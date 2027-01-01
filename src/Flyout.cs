@@ -15,7 +15,9 @@ sealed class Flyout : Form
     readonly List<Monitor> monitors;
     readonly List<Row> rows = [];
     readonly CheckBox? together;
-    bool syncing, closed;
+    readonly Color muted;
+    LinkLabel? update;
+    bool syncing, closed, installing;
 
     internal sealed class Row(Monitor monitor, TrackBar bar, Label value)
     {
@@ -38,7 +40,7 @@ sealed class Flyout : Form
         bool light = LightTheme();
         var back = light ? Color.FromArgb(0xF9, 0xF9, 0xF9) : Color.FromArgb(0x2B, 0x2B, 0x2B);
         var fore = light ? Color.FromArgb(0x1A, 0x1A, 0x1A) : Color.FromArgb(0xF2, 0xF2, 0xF2);
-        var muted = light ? Color.FromArgb(0x5F, 0x5F, 0x5F) : Color.FromArgb(0xB0, 0xB0, 0xB0);
+        muted = light ? Color.FromArgb(0x5F, 0x5F, 0x5F) : Color.FromArgb(0xB0, 0xB0, 0xB0);
         var buttonBack = light ? Color.White : Color.FromArgb(0x3A, 0x3A, 0x3A);
         var buttonLine = light ? Color.FromArgb(0xC8, 0xC8, 0xC8) : Color.FromArgb(0x55, 0x55, 0x55);
 
@@ -138,7 +140,7 @@ sealed class Flyout : Form
         Activated += (_, _) => activatedAt = DateTime.Now;
         Deactivate += (_, _) =>
         {
-            if (!closed && DateTime.Now - activatedAt > TimeSpan.FromMilliseconds(300))
+            if (!closed && !installing && DateTime.Now - activatedAt > TimeSpan.FromMilliseconds(300))
                 Close();
         };
         KeyDown += (_, e) =>
@@ -146,7 +148,75 @@ sealed class Flyout : Form
             if (e.KeyCode == Keys.Escape)
                 Close();
         };
-        Shown += async (_, _) => await LoadValuesAsync();
+        Shown += async (_, _) => await Task.WhenAll(LoadValuesAsync(), CheckForUpdateAsync());
+    }
+
+    /// <summary>Zeigt eine bekannte neue Version und sieht höchstens einmal am Tag bei GitHub nach.</summary>
+    async Task CheckForUpdateAsync()
+    {
+        if (!settings.CheckForUpdates)
+            return;
+        ShowUpdate();
+        if ((DateTime.Now - settings.LastUpdateCheck).Duration() < Updater.CheckInterval)
+            return;
+        try
+        {
+            var release = await Updater.LatestAsync();
+            (settings.LastUpdateCheck, settings.LatestVersion) = (DateTime.Now, release.Version.ToString());
+            settings.Save();
+            if (!closed)
+                ShowUpdate();
+        }
+        catch (Exception)
+        {
+            // Kein Netz oder GitHub nicht erreichbar: beim nächsten Öffnen wieder.
+        }
+    }
+
+    void ShowUpdate()
+    {
+        if (update is not null || !Updater.IsNewer(settings.LatestVersion))
+            return;
+        // Das Fenster ist schon skaliert, deshalb hier in Gerätepixeln; es wächst vom unteren Rand nach oben.
+        int extra = LogicalToDeviceUnits(28);
+        update = new LinkLabel
+        {
+            Text = $"Version {settings.LatestVersion} installieren", LinkColor = ForeColor, ActiveLinkColor = ForeColor, ForeColor = muted,
+            AutoEllipsis = true, Location = new Point(LogicalToDeviceUnits(16), ClientSize.Height - LogicalToDeviceUnits(4)),
+            Size = new Size(LogicalToDeviceUnits(ContentWidth), LogicalToDeviceUnits(22)),
+        };
+        update.LinkClicked += async (_, _) => await InstallUpdateAsync();
+        Controls.Add(update);
+        bool below = Top > Screen.FromControl(this).WorkingArea.Top + LogicalToDeviceUnits(12);
+        SetBounds(Left, below ? Top - extra : Top, Width, Height + extra);
+    }
+
+    /// <summary>Nur nach einem Klick. LUX läuft nicht dauerhaft, deshalb gilt die neue Version ab dem nächsten Öffnen.</summary>
+    async Task InstallUpdateAsync()
+    {
+        if (installing || update is null)
+            return;
+        installing = true;
+        (update.Text, update.LinkArea) = ("Wird installiert …", new LinkArea(0, 0));
+        try
+        {
+            var release = await Updater.LatestAsync();
+            await Updater.InstallAsync(release);
+            update.Text = $"Version {release.Version} gilt ab dem nächsten Öffnen.";
+        }
+        catch (Exception ex)
+        {
+            update.Text = $"Update fehlgeschlagen: {ex.Message}";
+        }
+        update.LinkArea = new LinkArea(0, 0);
+        installing = false;
+    }
+
+    protected override void OnFormClosing(FormClosingEventArgs e)
+    {
+        // Ein laufendes Update nicht mittendrin abbrechen, außer Windows fährt herunter.
+        e.Cancel |= installing && e.CloseReason == CloseReason.UserClosing;
+        base.OnFormClosing(e);
     }
 
     protected override void OnLoad(EventArgs e)

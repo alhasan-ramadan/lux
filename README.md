@@ -17,6 +17,10 @@
 - **Schließen:** Klick daneben oder Esc. LUX ist danach beendet; außer beim Bedienen läuft nichts im Hintergrund.
 - **Merken:** Beim Schließen speichert LUX den Wert im Monitor (DDC-Befehl „Save Current Settings“) und in den eigenen Einstellungen. Manche Monitore vergessen per Kabel gesetzte Werte trotzdem beim PC-Neustart; dagegen hilft eine Aufgabe bei der Anmeldung mit `Lux.exe --restore` (siehe Kommandozeile).
 
+## Updates
+
+Beim Öffnen sieht LUX höchstens einmal am Tag bei GitHub nach einer neuen Version. Gibt es eine, steht unten im Fenster „Version … installieren“. Erst nach dem Klick lädt LUX sie vom GitHub-Release, prüft die Prüfsumme und ob sie startet, und tauscht die `Lux.exe` aus; sie gilt ab dem nächsten Öffnen. Geht etwas schief, bleibt die alte Version. Abschalten lässt sich das mit `"CheckForUpdates": false` in `settings.json`.
+
 ## Voraussetzung
 
 DDC/CI muss im Menü des Monitors eingeschaltet sein, was meist ab Werk so ist. Eingebaute Laptop-Bildschirme regelt Windows auf anderem Weg; die zeigt LUX nicht.
@@ -32,11 +36,12 @@ Gut für Tastenkürzel: eine Verknüpfung auf `Lux.exe --change -10` anlegen und
 | `Lux.exe --set 50` | alle Monitore auf 50 % |
 | `Lux.exe --change +10` | alle Monitore 10 Prozentpunkte heller (`-10` dunkler) |
 | `Lux.exe --dump` | Monitore und Helligkeit ausgeben |
+| `Lux.exe --update` | die neueste Version installieren |
 | `Lux.exe --restore` | die zuletzt in LUX gewählte Helligkeit erneut setzen, ohne erst zu lesen; gedacht für eine Aufgabe „Bei Anmeldung“ mit etwa 20 s Verzögerung |
 
 ## Dateien
 
-- `%LOCALAPPDATA%\Lux\settings.json`: ob die Regler gemeinsam laufen und die zuletzt bekannte Helligkeit pro Monitor
+- `%LOCALAPPDATA%\Lux\settings.json`: ob die Regler gemeinsam laufen, die zuletzt bekannte Helligkeit pro Monitor und der Stand der Update-Suche
 
 ## Entfernen
 
