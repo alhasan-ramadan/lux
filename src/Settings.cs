@@ -18,6 +18,11 @@ sealed class Settings
     /// <summary>Alle Monitore bewegen sich zusammen.</summary>
     public bool Together { get; set; }
 
+    /// <summary>Einmal am Tag bei GitHub nachsehen, ob es eine neue Version gibt.</summary>
+    public bool CheckForUpdates { get; set; } = true;
+    public DateTime LastUpdateCheck { get; set; }
+    public string? LatestVersion { get; set; }
+
     /// <summary>Zuletzt bekannte Helligkeit pro Monitor, falls einer beim nächsten Mal das Lesen verweigert.</summary>
     public Dictionary<string, SavedBrightness> Monitors { get; set; } = [];
 

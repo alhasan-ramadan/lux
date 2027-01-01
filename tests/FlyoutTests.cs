@@ -74,7 +74,7 @@ public class FlyoutTests
     public void Schliessen_versteckt_zuerst_und_laeuft_nur_einmal() => OnWindowThread(() =>
     {
         var channel = new FakeChannel(40);
-        var flyout = new Flyout(new Settings(), [Create(channel, "A")]) { Opacity = 0 };
+        var flyout = new Flyout(new Settings { CheckForUpdates = false }, [Create(channel, "A")]) { Opacity = 0 };
         int closedCount = 0;
         flyout.FormClosed += (_, _) => closedCount++;
         flyout.Show();

@@ -15,6 +15,7 @@ static class Program
         if (!firstInstance)
             return 0;
 
+        Updater.CleanUp();
         ApplicationConfiguration.Initialize();
         Application.Run(new Flyout());
         return 0;
@@ -24,6 +25,13 @@ static class Program
     static int RunCommand(string[] args)
     {
         using var output = new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(false)) { AutoFlush = true };
+        if (args[0] == "--version")
+        {
+            output.WriteLine(Updater.Current);
+            return 0;
+        }
+        if (args[0] == "--update")
+            return Updater.RunCommand(output);
         var settings = Settings.Load();
         var monitors = Monitor.All();
         try
@@ -62,7 +70,7 @@ static class Program
                 case "--dump":
                     break;
                 default:
-                    output.WriteLine("Aufruf: Lux.exe [--set <Prozent> | --change <+/-Prozent> | --dump | --restore]");
+                    output.WriteLine("Aufruf: Lux.exe [--set <Prozent> | --change <+/-Prozent> | --dump | --restore | --update | --version]");
                     return 2;
             }
             foreach (var monitor in monitors)
