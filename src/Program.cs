@@ -33,15 +33,20 @@ static class Program
             if (args[0] == "--restore")
             {
                 foreach (var monitor in monitors)
-                    if (settings.LastBrightness.TryGetValue(monitor.Name, out int last))
+                    if (settings.For(monitor) is { } last)
                     {
-                        monitor.Set(last);
-                        output.WriteLine($"{monitor.Name}: {last * 100 / monitor.Max} %");
+                        monitor.Assume(last);
+                        monitor.Set(last.Value);
+                        output.WriteLine($"{monitor.Name}: {last.Value * 100 / last.Max} %");
                     }
                 return 0;
             }
-            foreach (var monitor in monitors)
-                monitor.Read();
+            // Alle gleichzeitig lesen. Wer nicht antwortet, behält die gemerkte Skala.
+            Task.WaitAll(monitors.Select(monitor => Task.Run(() =>
+            {
+                if (!monitor.Read() && settings.For(monitor) is { } saved)
+                    monitor.Assume(saved);
+            })).ToArray());
             switch (args[0])
             {
                 // Setzen geht auch bei Monitoren, die das Lesen verweigern; sie nehmen Befehle trotzdem an.
@@ -51,7 +56,7 @@ static class Program
                     break;
                 case "--change" when args.Length > 1 && int.TryParse(args[1].TrimEnd('%'), out int delta):
                     foreach (var monitor in monitors)
-                        if ((monitor.Brightness ?? settings.LastBrightness.GetValueOrDefault(monitor.Name, -1)) is int current and >= 0)
+                        if ((monitor.Brightness ?? settings.For(monitor)?.Value) is int current)
                             monitor.Set(current + delta * monitor.Max / 100);
                     break;
                 case "--dump":
@@ -61,19 +66,15 @@ static class Program
                     return 2;
             }
             foreach (var monitor in monitors)
-            {
                 output.WriteLine($"{monitor.Name}{(monitor.IsPrimary ? " (Hauptmonitor)" : "")}: "
                     + (monitor.Brightness is int value ? $"{value * 100 / monitor.Max} %" : "antwortet nicht"));
-                if (monitor.Brightness is int known)
-                    settings.LastBrightness[monitor.Name] = known;
-            }
-            settings.Save();
+            if (settings.Remember(monitors))
+                settings.Save();
             return 0;
         }
         finally
         {
-            foreach (var monitor in monitors)
-                monitor.Dispose();
+            Monitor.DisposeAll(monitors);
         }
     }
 }

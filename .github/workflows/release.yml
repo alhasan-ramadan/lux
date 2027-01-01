@@ -1,0 +1,42 @@
+name: Release
+
+# Ein Tag wie v0.4.0 testet, baut und veröffentlicht die Lux.exe.
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: 10.0.x
+      - name: Tag und Version vergleichen
+        run: |
+          $version = ([xml](Get-Content Lux.csproj)).SelectSingleNode('//Version').InnerText
+          if ($env:GITHUB_REF_NAME -ne "v$version") { throw "Tag $env:GITHUB_REF_NAME passt nicht zu Version $version in Lux.csproj" }
+      - name: Tests
+        run: dotnet run --project tests -c Release
+      - name: Build
+        run: .\build.ps1
+      - name: Veröffentlichen
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $hash = (Get-FileHash dist\Lux.exe -Algorithm SHA256).Hash.ToLower()
+          Set-Content dist\Lux.exe.sha256 "$hash  Lux.exe"
+          $notes = @"
+          ``Lux.exe`` laden, in einen festen Ordner legen und starten. Voraussetzung ist die [.NET 10 Desktop Runtime (x64)](https://dotnet.microsoft.com/download/dotnet/10.0).
+
+          Die Datei ist nicht signiert, Windows kann beim ersten Start warnen. SHA-256: ``$hash``
+          "@
+          gh release create $env:GITHUB_REF_NAME dist\Lux.exe dist\Lux.exe.sha256 --verify-tag --title "LUX $env:GITHUB_REF_NAME" --notes $notes --generate-notes
+          if ($LASTEXITCODE -ne 0) { throw 'Release fehlgeschlagen' }

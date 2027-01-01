@@ -11,16 +11,30 @@ sealed class Flyout : Form
 {
     const int ContentWidth = 300;
 
-    readonly Settings settings = Settings.Load();
-    readonly List<Monitor> monitors = Monitor.All();
+    readonly Settings settings;
+    readonly List<Monitor> monitors;
     readonly List<Row> rows = [];
     readonly CheckBox? together;
-    bool syncing;
+    bool syncing, closed;
 
-    sealed record Row(Monitor Monitor, TrackBar Bar, Label Value);
-
-    public Flyout()
+    internal sealed class Row(Monitor monitor, TrackBar bar, Label value)
     {
+        public Monitor Monitor { get; } = monitor;
+        public TrackBar Bar { get; } = bar;
+        public Label Value { get; } = value;
+        /// <summary>Der Monitor hat geantwortet oder alle Versuche sind durch.</summary>
+        public bool Loaded { get; set; }
+        /// <summary>Vorher gewählte Stufe in Prozent; gilt statt des gelesenen Werts.</summary>
+        public int? Wanted { get; set; }
+    }
+
+    internal IReadOnlyList<Row> Rows => rows;
+
+    public Flyout() : this(Settings.Load(), Monitor.All()) { }
+
+    internal Flyout(Settings settings, List<Monitor> monitors)
+    {
+        (this.settings, this.monitors) = (settings, monitors);
         bool light = LightTheme();
         var back = light ? Color.FromArgb(0xF9, 0xF9, 0xF9) : Color.FromArgb(0x2B, 0x2B, 0x2B);
         var fore = light ? Color.FromArgb(0x1A, 0x1A, 0x1A) : Color.FromArgb(0xF2, 0xF2, 0xF2);
@@ -64,6 +78,15 @@ sealed class Flyout : Form
                 Location = new Point(x - 6, y), Size = new Size(ContentWidth + 12, 30),
             };
             var row = new Row(monitor, bar, value);
+            // Mit gemerktem Wert gleich bedienbar; die Antwort des Monitors kommt nach.
+            if (settings.For(monitor) is { } saved)
+            {
+                monitor.Assume(saved);
+                bar.Maximum = saved.Max;
+                bar.Value = Math.Clamp(saved.Value, 0, saved.Max);
+                bar.Enabled = true;
+                value.Text = $"≈ {Percent(monitor, bar.Value)}";
+            }
             bar.ValueChanged += (_, _) =>
             {
                 if (!syncing)
@@ -115,7 +138,7 @@ sealed class Flyout : Form
         Activated += (_, _) => activatedAt = DateTime.Now;
         Deactivate += (_, _) =>
         {
-            if (DateTime.Now - activatedAt > TimeSpan.FromMilliseconds(300))
+            if (!closed && DateTime.Now - activatedAt > TimeSpan.FromMilliseconds(300))
                 Close();
         };
         KeyDown += (_, e) =>
@@ -144,38 +167,63 @@ sealed class Flyout : Form
     /// <summary>
     /// Liest alle Monitore parallel; jeder Regler wird frei, sobald sein Monitor fertig ist. Manche Monitore
     /// (der Samsung C24F390 nach einem Neustart) verweigern das Lesen, nehmen Befehle aber an. Dann bleibt der
-    /// Regler bedienbar und startet beim zuletzt bekannten Wert, mit „≈“ davor.
+    /// Regler bedienbar und startet beim zuletzt bekannten Wert, mit „≈“ davor. Was schon vor der Antwort gewählt
+    /// wurde, bleibt.
     /// </summary>
-    Task LoadValuesAsync() => Task.WhenAll(rows.Select(async row =>
+    internal Task LoadValuesAsync() => Task.WhenAll(rows.Select(async row =>
     {
         bool answered = await Task.Run(row.Monitor.Read);
-        int value = row.Monitor.Brightness ?? settings.LastBrightness.GetValueOrDefault(row.Monitor.Name, row.Monitor.Max);
+        if (IsDisposed)
+            return;
+        int value = row.Monitor.Brightness ?? settings.For(row.Monitor)?.Value ?? row.Monitor.Max;
         syncing = true;
+        row.Loaded = true;
         row.Bar.Maximum = row.Monitor.Max;
-        row.Bar.Value = Math.Clamp(value, 0, row.Monitor.Max);
         row.Bar.Enabled = true;
-        row.Value.Text = answered ? Percent(row.Monitor, value) : $"≈ {Percent(row.Monitor, value)}";
+        if (row.Wanted is int percent)
+        {
+            SetRow(row, percent * row.Monitor.Max / 100);
+        }
+        else
+        {
+            row.Bar.Value = Math.Clamp(value, 0, row.Monitor.Max);
+            row.Value.Text = answered ? Percent(row.Monitor, value) : $"≈ {Percent(row.Monitor, value)}";
+        }
         syncing = false;
     }));
 
     void Apply(Row source, int value)
     {
+        int percent = value * 100 / source.Monitor.Max;
+        if (!source.Loaded)
+            source.Wanted = percent;
         source.Monitor.Set(value);
         source.Value.Text = Percent(source.Monitor, value);
         if (together?.Checked != true)
             return;
         syncing = true;
-        foreach (var row in rows.Where(r => r != source && r.Bar.Enabled))
-            SetRow(row, value * row.Monitor.Max / source.Monitor.Max);
+        foreach (var row in rows.Where(r => r != source))
+            SetPercent(row, percent);
         syncing = false;
     }
 
-    void SetAll(int percent)
+    internal void SetAll(int percent)
     {
         syncing = true;
-        foreach (var row in rows.Where(r => r.Bar.Enabled))
-            SetRow(row, percent * row.Monitor.Max / 100);
+        foreach (var row in rows)
+            SetPercent(row, percent);
         syncing = false;
+    }
+
+    /// <summary>Stellt einen Monitor ein. Ist seine Skala noch unbekannt, geschieht das, sobald er geantwortet hat.</summary>
+    static void SetPercent(Row row, int percent)
+    {
+        if (!row.Loaded)
+            row.Wanted = percent;
+        if (row.Bar.Enabled)
+            SetRow(row, percent * row.Monitor.Max / 100);
+        else
+            row.Value.Text = $"{percent} %";
     }
 
     static void SetRow(Row row, int value)
@@ -189,17 +237,19 @@ sealed class Flyout : Form
 
     protected override void OnFormClosed(FormClosedEventArgs e)
     {
+        // Sofort verschwinden; das Speichern im Monitor dauert einen Moment. Das Verstecken nimmt dem Fenster den
+        // Fokus, was sonst ein zweites Schließen auslösen würde.
+        closed = true;
+        Hide();
         bool changed = together is not null && together.Checked != settings.Together;
         settings.Together = together?.Checked ?? settings.Together;
-        foreach (var monitor in monitors.Where(m => m.Brightness is not null))
-        {
-            changed |= settings.LastBrightness.GetValueOrDefault(monitor.Name, -1) != monitor.Brightness;
-            settings.LastBrightness[monitor.Name] = monitor.Brightness!.Value;
-        }
+        // Gewählt, aber der Monitor hat bis jetzt nicht geantwortet: trotzdem setzen, Befehle nimmt er meist an.
+        foreach (var row in rows.Where(r => !r.Loaded && !r.Bar.Enabled && r.Wanted is not null))
+            row.Monitor.Set(row.Wanted!.Value * row.Monitor.Max / 100);
+        changed |= settings.Remember(monitors);
         if (changed)
             settings.Save();
-        foreach (var monitor in monitors)
-            monitor.Dispose();
+        Monitor.DisposeAll(monitors);
         base.OnFormClosed(e);
     }
 
