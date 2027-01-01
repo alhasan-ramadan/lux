@@ -4,11 +4,17 @@ using Microsoft.Win32;
 
 namespace Lux;
 
+/// <summary>Die Befehle an einen Monitor; in den Tests steht dahinter ein nachgestellter.</summary>
+interface IDdcChannel : IDisposable
+{
+    bool TryRead(out int current, out int max);
+    bool TryWrite(int value);
+    void Save();
+}
+
 /// <summary>Ein Monitor, dessen Helligkeit sich über DDC/CI (also übers Grafikkabel) einstellen lässt.</summary>
 sealed class Monitor : IDisposable
 {
-    const byte BrightnessCode = 0x10;
-
     static readonly Dictionary<string, string> Makers = new()
     {
         ["ACR"] = "Acer", ["AOC"] = "AOC", ["AUS"] = "ASUS", ["BNQ"] = "BenQ", ["DEL"] = "Dell", ["GBT"] = "Gigabyte",
@@ -16,23 +22,31 @@ sealed class Monitor : IDisposable
         ["SAM"] = "Samsung", ["SEC"] = "Samsung", ["VSC"] = "ViewSonic",
     };
 
-    readonly IntPtr handle;
-    readonly object gate = new();
+    // DDC/CI will mindestens 50 ms zwischen zwei Befehlen; manche Monitore verschlucken sonst einen.
+    const int CommandGap = 50;
+
+    readonly IDdcChannel channel;
+    readonly object gate = new();   // Werte und Warteschlange
+    readonly object bus = new();    // immer nur ein Befehl gleichzeitig zum Monitor
     int? pending;
-    bool writing, wrote;
+    bool writing, wrote, touched;
+    volatile bool closing;
 
     public string Name { get; }
+    /// <summary>Schlüssel in den Einstellungen; auch bei zwei gleichen Modellen eindeutig.</summary>
+    public string Key { get; }
     public bool IsPrimary { get; }
     public int Max { get; private set; } = 100;
     /// <summary>Letzter bekannter Wert; null, solange er nicht gelesen ist oder sich nicht lesen lässt.</summary>
     public int? Brightness { get; private set; }
 
-    Monitor(IntPtr handle, string name, bool isPrimary) => (this.handle, Name, IsPrimary) = (handle, name, isPrimary);
+    internal Monitor(IDdcChannel channel, string name, string key, bool isPrimary) =>
+        (this.channel, Name, Key, IsPrimary) = (channel, name, key, isPrimary);
 
     /// <summary>Alle Monitore, Hauptmonitor zuerst, dann von links nach rechts. Liest noch keine Werte.</summary>
     public static List<Monitor> All()
     {
-        var found = new List<(Monitor Monitor, int Left)>();
+        var found = new List<(IntPtr Handle, string Name, string Instance, bool Primary, int Left)>();
         EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, (hMonitor, _, _, _) =>
         {
             var info = new MONITORINFOEX { cbSize = Marshal.SizeOf<MONITORINFOEX>() };
@@ -43,23 +57,62 @@ sealed class Monitor : IDisposable
                 return true;
             bool primary = (info.dwFlags & MONITORINFOF_PRIMARY) != 0;
             foreach (var p in physical)
-                found.Add((new Monitor(p.hPhysicalMonitor, NameOf(info.szDevice, found.Count + 1), primary), info.rcMonitor.Left));
+            {
+                var (name, instance) = Identify(info.szDevice, found.Count + 1);
+                found.Add((p.hPhysicalMonitor, name, instance, primary, info.rcMonitor.Left));
+            }
             return true;
         }, IntPtr.Zero);
-        return found.OrderByDescending(f => f.Monitor.IsPrimary).ThenBy(f => f.Left).Select(f => f.Monitor).ToList();
+
+        var sorted = found.OrderByDescending(f => f.Primary).ThenBy(f => f.Left).ToList();
+        var labels = Distinguish(sorted.Select(f => (f.Name, f.Instance)).ToList());
+        return sorted.Select((f, i) => new Monitor(new DdcChannel(f.Handle), labels[i].Name, labels[i].Key, f.Primary)).ToList();
+    }
+
+    /// <summary>
+    /// Ein einzelnes Modell heißt überall wie das Modell. Gibt es mehrere gleiche, bekommen sie im Fenster eine
+    /// Nummer und in den Einstellungen ihren Anschluss als Zusatz.
+    /// </summary>
+    internal static List<(string Name, string Key)> Distinguish(List<(string Name, string Instance)> monitors)
+    {
+        var seen = new Dictionary<string, int>();
+        return monitors.Select(m =>
+        {
+            if (monitors.Count(other => other.Name == m.Name) == 1)
+                return (m.Name, m.Name);
+            int number = seen[m.Name] = seen.GetValueOrDefault(m.Name) + 1;
+            return ($"{m.Name} {number}", $"{m.Name} [{(m.Instance.Length > 0 ? m.Instance : number.ToString())}]");
+        }).ToList();
+    }
+
+    /// <summary>Übernimmt die gemerkte Skala, damit sich der Monitor auch ohne Lesen richtig einstellen lässt.</summary>
+    public void Assume(SavedBrightness saved)
+    {
+        lock (gate)
+            Max = saved.Max;
     }
 
     /// <summary>
     /// Liest die aktuelle Helligkeit; dauert pro Monitor etwa 60 ms. Manche Monitore (etwa der Samsung C24F390)
-    /// antworten kurz nach einem Befehl nicht, deshalb bis zu zehn Versuche mit kurzer Pause.
+    /// antworten kurz nach einem Befehl nicht, deshalb bis zu zehn Versuche mit kurzer Pause. Hat inzwischen
+    /// jemand einen Wert gesetzt, gilt der; dann kommt nur die Skala aus dem Monitor.
     /// </summary>
     public bool Read()
     {
-        for (int attempt = 0; attempt < 10; attempt++)
+        for (int attempt = 0; attempt < 10 && !closing; attempt++)
         {
-            if (GetVCPFeatureAndVCPFeatureReply(handle, BrightnessCode, IntPtr.Zero, out int current, out int max))
+            bool answered;
+            int current, max;
+            lock (bus)
+                answered = channel.TryRead(out current, out max);
+            if (answered)
             {
-                (Brightness, Max) = (current, max > 0 ? max : 100);
+                lock (gate)
+                {
+                    Max = max > 0 ? max : 100;
+                    if (!touched)
+                        Brightness = current;
+                }
                 return true;
             }
             Thread.Sleep(150);
@@ -70,10 +123,11 @@ sealed class Monitor : IDisposable
     /// <summary>Setzt die Helligkeit im Hintergrund. Schnelle Folgen beim Ziehen werden zusammengefasst.</summary>
     public void Set(int value)
     {
-        value = Math.Clamp(value, 0, Max);
-        Brightness = value;
         lock (gate)
         {
+            value = Math.Clamp(value, 0, Max);
+            Brightness = value;
+            touched = true;
             pending = value;
             if (writing)
                 return;
@@ -93,17 +147,20 @@ sealed class Monitor : IDisposable
                     }
                     (next, pending) = (queued, null);
                 }
-                // DDC/CI will mindestens 50 ms zwischen zwei Befehlen; manche Monitore verschlucken sonst einen.
                 for (int attempt = 0; attempt < 3; attempt++)
                 {
-                    if (SetVCPFeature(handle, BrightnessCode, (uint)next))
+                    lock (bus)
                     {
-                        wrote = true;
-                        break;
+                        bool accepted = channel.TryWrite(next);
+                        Thread.Sleep(CommandGap);
+                        if (accepted)
+                        {
+                            wrote = true;
+                            break;
+                        }
                     }
-                    Thread.Sleep(100);
+                    Thread.Sleep(CommandGap);
                 }
-                Thread.Sleep(50);
             }
         });
     }
@@ -112,37 +169,71 @@ sealed class Monitor : IDisposable
     {
         // Erst alles schreiben, was noch ansteht. Dann einmal im Monitor speichern: Der Samsung C24F390 vergisst
         // per Kabel gesetzte Werte sonst beim nächsten PC-Neustart. Nur einmal am Ende, nicht bei jedem Schritt.
+        closing = true;
         SpinWait.SpinUntil(() => { lock (gate) return !writing; }, TimeSpan.FromSeconds(2));
-        if (wrote)
+        lock (bus)
         {
-            Thread.Sleep(50);
-            SaveCurrentSettings(handle);
+            if (wrote)
+                channel.Save();
+            channel.Dispose();
         }
-        DestroyPhysicalMonitor(handle);
     }
 
-    /// <summary>Hersteller und Modell aus den Monitordaten (EDID), etwa „Acer XV272K LV“.</summary>
-    static string NameOf(string displayDevice, int number)
+    /// <summary>Beendet alle Monitore gleichzeitig, damit ein langsamer die anderen nicht aufhält.</summary>
+    public static void DisposeAll(IEnumerable<Monitor> monitors) =>
+        Task.WaitAll(monitors.Select(m => Task.Run(m.Dispose)).ToArray());
+
+    /// <summary>Hersteller und Modell aus den Monitordaten (EDID), etwa „Acer XV272K LV“, und die Instanz am Anschluss.</summary>
+    static (string Name, string Instance) Identify(string displayDevice, int number)
     {
         var device = new DISPLAY_DEVICE { cb = Marshal.SizeOf<DISPLAY_DEVICE>() };
         if (!EnumDisplayDevices(displayDevice, 0, ref device, EDD_GET_DEVICE_INTERFACE_NAME))
-            return $"Monitor {number}";
+            return ($"Monitor {number}", "");
         // Etwa \\?\DISPLAY#ACR1234#5&abc&0&UID1#{...}: Herstellerkennung + Instanz in der Registry.
         var parts = device.DeviceID.Split('#');
         if (parts.Length < 3 || parts[1].Length < 3)
-            return $"Monitor {number}";
+            return ($"Monitor {number}", "");
         string code = parts[1], maker = Makers.GetValueOrDefault(code[..3], code[..3]);
         using var key = Registry.LocalMachine.OpenSubKey($@"SYSTEM\CurrentControlSet\Enum\DISPLAY\{code}\{parts[2]}\Device Parameters");
-        return key?.GetValue("EDID") is byte[] edid && ModelFromEdid(edid) is { } model ? $"{maker} {model}" : $"{maker} {code}";
+        string name = key?.GetValue("EDID") is byte[] edid && ModelFromEdid(edid) is { } model ? $"{maker} {model}" : $"{maker} {code}";
+        return (name, parts[2]);
     }
 
-    static string? ModelFromEdid(byte[] edid)
+    internal static string? ModelFromEdid(byte[] edid)
     {
         // Vier Beschreibungsblöcke à 18 Byte ab Byte 54; Typ 0xFC enthält den Modellnamen.
         for (int offset = 54; offset + 18 <= Math.Min(edid.Length, 126); offset += 18)
             if (edid[offset] == 0 && edid[offset + 1] == 0 && edid[offset + 3] == 0xFC)
                 return Encoding.ASCII.GetString(edid, offset + 5, 13).Split('\n')[0].Trim();
         return null;
+    }
+
+    /// <summary>Nach Dispose lehnt der Kanal alles ab: Die Kennung gehört dann nicht mehr uns.</summary>
+    sealed class DdcChannel(IntPtr handle) : IDdcChannel
+    {
+        const byte BrightnessCode = 0x10;
+        bool disposed;
+
+        public bool TryRead(out int current, out int max)
+        {
+            (current, max) = (0, 0);
+            return !disposed && GetVCPFeatureAndVCPFeatureReply(handle, BrightnessCode, IntPtr.Zero, out current, out max);
+        }
+
+        public bool TryWrite(int value) => !disposed && SetVCPFeature(handle, BrightnessCode, (uint)value);
+
+        public void Save()
+        {
+            if (!disposed)
+                SaveCurrentSettings(handle);
+        }
+
+        public void Dispose()
+        {
+            if (!disposed)
+                DestroyPhysicalMonitor(handle);
+            disposed = true;
+        }
     }
 
     const int MONITORINFOF_PRIMARY = 1;
